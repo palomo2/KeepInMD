@@ -1,0 +1,38 @@
+# OpenCode session artifacts (temp files, probes)
+.opencode/
+
+# .NET build output
+bin/
+obj/
+[Tt]est[Rr]esult*/
+*.nupkg
+publish/
+
+# Visual Studio / Rider / VS Code
+.vs/
+.vscode/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.idea/
+
+# Local secrets / environment files (never commit)
+.env
+.env.*
+
+# OS junk files
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Memory store (brief v20): the whole folder is NOT versioned in this repo.
+# Notes may carry sensitive content (local paths, credentials, client data)
+# and would travel to every remote, public ones included; whether to commit a
+# store is a per-project decision. `**/` so nested stores (a subdirectory
+# used as a project) are covered too.
+**/.memory/
+
+# ONNX embedding models: large external artifacts, downloaded separately.
+# Remove this section if you decide to commit them (e.g. via Git LFS).
+models/

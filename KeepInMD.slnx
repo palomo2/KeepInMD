@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/KeepInMD/KeepInMD.csproj" />
+  <Project Path="tests/KeepInMD.Tests/KeepInMD.Tests.csproj" />
+</Solution>
