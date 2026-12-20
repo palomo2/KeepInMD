@@ -34,10 +34,19 @@ internal static class DocumentMapper
             Status = status,
             FilePath = GetString(reader, "file_path"),
             ContentHash = GetString(reader, "content_hash"),
-            Assets = ParseAssets(GetString(reader, "assets_json")),
+            Assets = ParseAssets(GetString(reader, "assets_json"), docKey),
             CreatedAt = ParseDate(GetString(reader, "created_at"), "created_at", docKey),
             UpdatedAt = ParseDate(GetString(reader, "updated_at"), "updated_at", docKey),
-            Relations = NoteRelations.Empty, // filled by the repository when needed
+            // superseded_by is per ROW (this version's own successor pointer);
+            // the outgoing arcs are filled by the repository when needed.
+            Relations = reader.IsDBNull(reader.GetOrdinal("superseded_by"))
+                ? NoteRelations.Empty
+                : new NoteRelations
+                {
+                    Supersedes = [],
+                    Related = [],
+                    SupersededBy = reader.GetString(reader.GetOrdinal("superseded_by")),
+                },
         };
     }
 
@@ -51,7 +60,7 @@ internal static class DocumentMapper
     public static string EncodeAssets(IReadOnlyList<string> assets) =>
         JsonSerializer.Serialize(assets);
 
-    private static IReadOnlyList<string> ParseAssets(string json)
+    private static IReadOnlyList<string> ParseAssets(string json, string docKey)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -64,7 +73,9 @@ internal static class DocumentMapper
         }
         catch (JsonException)
         {
-            return [];
+            // Corrupted value, not an absent one (audit L8): mask it as []
+            // and the note silently loses its assets; raise instead.
+            throw Corrupted($"documents.assets_json '{json}' for doc_key '{docKey}'");
         }
     }
 

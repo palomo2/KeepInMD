@@ -143,6 +143,7 @@ public static class FrontmatterParser
             throw new FrontmatterException("frontmatter must be a YAML mapping", filePath);
         }
 
+        EnsureUniqueKeys(map, filePath);
         return map;
     }
 
@@ -157,8 +158,11 @@ public static class FrontmatterParser
         }
 
         var title = RequireScalar(map, "title", filePath);
-        if (title.Length == 0)
+        if (string.IsNullOrWhiteSpace(title))
         {
+            // Same rule Serialize enforces on write (audit L26): a
+            // whitespace-only title must not parse, or an update rewriting
+            // the file would fail midway through the mutation.
             throw new FrontmatterException("'title' must not be empty", filePath);
         }
 
@@ -181,6 +185,13 @@ public static class FrontmatterParser
         var updatedAt = RequireDate(map, "updated_at", filePath);
         var relations = BuildRelations(map, filePath);
         var assets = GetScalarList(map, "assets", filePath);
+        foreach (var asset in assets)
+        {
+            // Assets are store-relative paths (audit M12): rooted or ".."
+            // values would point outside the store.
+            EnsureRelativeStorePath(asset, "assets", filePath);
+        }
+
         var summary = GetOptionalScalar(map, "summary", filePath) ?? "";
 
         return new NoteFrontmatter
@@ -211,13 +222,31 @@ public static class FrontmatterParser
             throw new FrontmatterException("'relations' must be a mapping", filePath);
         }
 
+        EnsureUniqueKeys(relationsMap, filePath);
+
         var supersedes = GetScalarList(relationsMap, "supersedes", filePath);
         var related = GetScalarList(relationsMap, "related", filePath);
+
+        // Relations hold doc_keys, not paths (audit M12): enforce the slug
+        // format instead of storing whatever the file carries.
+        foreach (var key in supersedes)
+        {
+            EnsureDocKeyEntry(key, "relations.supersedes", filePath);
+        }
+
+        foreach (var key in related)
+        {
+            EnsureDocKeyEntry(key, "relations.related", filePath);
+        }
 
         var supersededByNode = Find(relationsMap, "superseded_by");
         string? supersededBy = supersededByNode is null || IsYamlNull(supersededByNode)
             ? null
             : ScalarText(supersededByNode, "relations.superseded_by", filePath);
+        if (supersededBy is not null)
+        {
+            EnsureRelativeStorePath(supersededBy, "relations.superseded_by", filePath);
+        }
 
         return new NoteRelations
         {
@@ -314,8 +343,72 @@ public static class FrontmatterParser
         return null;
     }
 
+    /// <summary>
+    /// Rejects duplicate mapping keys (audit M12): YAML forbids them, and
+    /// silent first-win would let a crafted file shadow required fields.
+    /// Applied to every mapping level that is read (top level, relations).
+    /// </summary>
+    private static void EnsureUniqueKeys(YamlMappingNode map, string? filePath)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in map.Children)
+        {
+            if (entry.Key is not YamlScalarNode { Value: { } key })
+            {
+                continue; // non-scalar keys fail later with a type error
+            }
+
+            if (!seen.Add(key))
+            {
+                throw new FrontmatterException($"duplicate frontmatter key '{key}'", filePath);
+            }
+        }
+    }
+
+    /// <summary>Relation entries must be valid doc_key slugs (audit M12).</summary>
+    private static void EnsureDocKeyEntry(string value, string field, string? filePath)
+    {
+        if (!DocKeyValidator.IsValid(value))
+        {
+            throw new FrontmatterException($"invalid doc_key '{value}' in {field}", filePath);
+        }
+    }
+
+    /// <summary>
+    /// Rejects values that are not store-relative paths (audit M12): rooted
+    /// paths, ~ expansion and ".." segments would point outside the store.
+    /// Defense in depth — the resolving layers re-check with PathGuard.
+    /// </summary>
+    private static void EnsureRelativeStorePath(string value, string field, string? filePath)
+    {
+        var looksRooted = value.Length > 0
+            && (value[0] == '/' || value[0] == '\\' || value[0] == '~'
+                || Path.IsPathRooted(value)
+                || (value.Length >= 2 && value[1] == ':'));
+        if (looksRooted)
+        {
+            throw new FrontmatterException(
+                $"field '{field}' must be a store-relative path (got '{value}')", filePath);
+        }
+
+        foreach (var segment in value.Split('/', '\\'))
+        {
+            if (segment == "..")
+            {
+                throw new FrontmatterException(
+                    $"field '{field}' must not contain '..' segments (got '{value}')", filePath);
+            }
+        }
+    }
+
+    /// <summary>
+    /// YAML null detection (audit M12): only UNQUOTED plain scalars —
+    /// <c>null</c>, <c>~</c>, empty — count as null. A quoted "null" is the
+    /// string "null" (a title of "null" must survive), and quoted styles
+    /// likewise keep their literal value.
+    /// </summary>
     private static bool IsYamlNull(YamlNode node) =>
-        node is YamlScalarNode { Value: null or "" or "null" or "~" };
+        node is YamlScalarNode { Value: null or "" or "null" or "~", Style: ScalarStyle.Plain };
 
     private static string ScalarText(YamlNode node, string field, string? filePath) =>
         node is YamlScalarNode { Value: { } value }

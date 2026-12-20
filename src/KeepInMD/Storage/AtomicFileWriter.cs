@@ -63,7 +63,7 @@ public static class AtomicFileWriter
 
                     break;
                 }
-                catch (IOException) when (attempt < SwapDelaysMs.Length - 1)
+                catch (IOException) when (attempt < SwapDelaysMs.Length)
                 {
                     await Task.Delay(SwapDelaysMs[attempt], cancellationToken);
                 }

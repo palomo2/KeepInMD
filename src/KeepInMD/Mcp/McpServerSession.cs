@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using KeepInMD.Application;
+using KeepInMD.Embeddings;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -22,10 +23,18 @@ public sealed class McpServerSession : IDisposable
 {
     private readonly ILoggerFactory _loggerFactory;
 
-    private McpServerSession(McpServer server, ILoggerFactory loggerFactory)
+    /// <summary>
+    /// The session-scoped embedding service, when THIS session created it
+    /// (audit M1). A test-injected <see cref="McpHost.EmbeddingOverride"/>
+    /// stays null here: the caller owns that instance and disposes it.
+    /// </summary>
+    private readonly IDisposable? _sessionEmbeddings;
+
+    private McpServerSession(McpServer server, ILoggerFactory loggerFactory, IDisposable? sessionEmbeddings)
     {
         Server = server;
         _loggerFactory = loggerFactory;
+        _sessionEmbeddings = sessionEmbeddings;
     }
 
     /// <summary>The underlying SDK server (exposed for tests and advanced hosting).</summary>
@@ -67,7 +76,30 @@ public sealed class McpServerSession : IDisposable
             PromptCollection = new McpServerPrimitiveCollection<McpServerPrompt>(StringComparer.Ordinal),
         };
 
-        var tools = new McpTools(host, logger);
+        // One embedding service per server session (audit M1): shared across
+        // all tool calls instead of a fresh ONNX session per call, disposed
+        // with the session. The factory resolves settings AT FIRST USE (not
+        // here) with the same logic McpTools.BuildService uses for its
+        // fail-fast check, so both agree on the model location. A test
+        // override is passed through untouched (caller-owned, not disposed).
+        IDisposable? sessionOwnedEmbeddings = null;
+        IEmbeddingService sharedEmbeddings;
+        if (host.EmbeddingOverride is not null)
+        {
+            sharedEmbeddings = host.EmbeddingOverride;
+        }
+        else
+        {
+            var wrapper = new LazyEmbeddingService(() =>
+            {
+                var (_, factorySettings) = StoreBootstrap.Resolve(host.StartDirectory, host.GlobalRootOverride);
+                return Cli.ModelPaths.BuildEmbeddingService(factorySettings, host.ModelsDir);
+            });
+            sharedEmbeddings = wrapper;
+            sessionOwnedEmbeddings = wrapper;
+        }
+
+        var tools = new McpTools(host, logger, sharedEmbeddings);
 
         RegisterTool(serverOptions, tools, "memory_init", nameof(McpTools.Init),
             "Initialize a memory store (global or project): creates the folder structure, default config, empty database and INDEX.md. Idempotent.",
@@ -96,7 +128,11 @@ public sealed class McpServerSession : IDisposable
 
         var transport = new StreamServerTransport(host.InputStream, host.OutputStream, "keepinmd");
         var server = McpServer.Create(transport, serverOptions);
-        return new McpServerSession(server, loggerFactory);
+        return new McpServerSession(
+            server,
+            loggerFactory,
+            // Only dispose what THIS session created; a test override is caller-owned.
+            sessionOwnedEmbeddings);
     }
 
     /// <summary>Runs the server until the cancellation token fires (client disconnect / shutdown).</summary>
@@ -105,6 +141,7 @@ public sealed class McpServerSession : IDisposable
     public void Dispose()
     {
         (Server as IDisposable)?.Dispose();
+        _sessionEmbeddings?.Dispose(); // releases the shared ONNX session (audit M1/L5)
         _loggerFactory.Dispose();
     }
 

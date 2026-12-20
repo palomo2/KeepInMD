@@ -599,6 +599,18 @@ public sealed class CliApp
                     $"mcp startup failed code={ex.Code.ToWireCode()} {ex.Message}"));
                 return ex.ExitCode;
             }
+            catch (Exception ex)
+            {
+                // Audit M8: anything else (corrupt config IOException during
+                // store detection, etc.) must not escape as an unhandled
+                // crash. Same contract as the verb pipeline: full details to
+                // stderr only, sanitized line + exit 1 on the wire.
+                _host.Stderr.WriteLine(ex);
+                _host.Stderr.WriteLine(CliLogging.FormatLine(
+                    LogLevel.Error,
+                    $"mcp startup failed code={ErrorCode.Internal} unexpected internal error; details were written to stderr"));
+                return (int)ErrorCode.Internal;
+            }
 
             using (session)
             {

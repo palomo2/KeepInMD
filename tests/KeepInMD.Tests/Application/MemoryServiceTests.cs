@@ -278,7 +278,7 @@ public class MemoryServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Update_OverwriteMode_TitleOnly_SkipsReindex()
+    public async Task Update_OverwriteMode_TitleOnly_SkipsChunkReindex_ReembedsSummaryVector()
     {
         await _service.InitializeAsync(new InitRequest { Store = "project" });
         var created = await _service.CreateNoteAsync(new CreateNoteRequest
@@ -298,14 +298,24 @@ public class MemoryServiceTests : IDisposable
             Mode = UpdateMode.Overwrite,
         });
 
-        // Body unchanged -> stored chunks/vectors still valid -> no re-embedding.
-        Assert.Equal(callsAfterCreate, _harness.Embeddings.EmbedCallCount);
+        // Body unchanged -> stored chunks still valid -> no chunk re-embedding.
+        // The summary channel embeds title + summary + tags, so a title change
+        // DOES re-embed exactly the summary vector (audit M2): one extra call.
+        Assert.Equal(callsAfterCreate + 1, _harness.Embeddings.EmbedCallCount);
         Assert.Equal(created.FilePath, update.FilePath);
 
         var note = await ProjectStore.FindActiveAsync("note-a");
         Assert.NotNull(note);
         Assert.Equal("Titolo nuovo", note!.Frontmatter.Title);
         Assert.Equal("Corpo stabile gamma.", note.Body);
+
+        // The summary vector now reflects the NEW title.
+        var hits = await _service.SearchAsync(new SearchRequest
+        {
+            Query = "Titolo nuovo",
+            TopK = 0,
+        });
+        Assert.Contains("note-a", hits.Hits.Select(hit => hit.DocKey));
     }
 
     [Fact]
@@ -398,6 +408,90 @@ public class MemoryServiceTests : IDisposable
         });
 
         Assert.Contains("note-a", update.ImpactedReferences);
+    }
+
+    [Fact]
+    public async Task Update_StaleArcInIndex_NotReportedAsImpacted()
+    {
+        await _service.InitializeAsync(new InitRequest { Store = "project" });
+        await _service.CreateNoteAsync(new CreateNoteRequest
+        {
+            DocKey = "note-a",
+            Title = "A",
+            Kind = DocumentKind.Guides,
+            ContentMd = "Corpo a.",
+        });
+        await _service.CreateNoteAsync(new CreateNoteRequest
+        {
+            DocKey = "note-b",
+            Title = "B",
+            Kind = DocumentKind.Guides,
+            ContentMd = "Corpo b.",
+        });
+        await _service.LinkNotesAsync(new LinkNoteRequest
+        {
+            SourceKey = "note-a",
+            TargetKey = "note-b",
+            Type = RelationType.Related,
+        });
+
+        // Sanity: with the arc live in both file and index, the link is reported.
+        var live = await _service.UpdateNoteAsync(new UpdateNoteRequest
+        {
+            DocKey = "note-b",
+            ContentMd = "Corpo b v2.",
+        });
+        Assert.Contains("note-a", live.ImpactedReferences);
+
+        // Edit note-a's frontmatter EXTERNALLY (drop the arc) without
+        // reindexing: the arc table still claims note-a -> note-b (audit M10).
+        // The impacted check must verify against the current active file.
+        var noteA = await ProjectStore.FindActiveAsync("note-a");
+        Assert.NotNull(noteA);
+        await ProjectStore.OverwriteNoteAsync(
+            noteA!.RelativePath,
+            noteA.Frontmatter with { Relations = NoteRelations.Empty },
+            noteA.Body);
+
+        var stale = await _service.UpdateNoteAsync(new UpdateNoteRequest
+        {
+            DocKey = "note-b",
+            ContentMd = "Corpo b v3.",
+        });
+        Assert.DoesNotContain("note-a", stale.ImpactedReferences);
+    }
+
+    [Fact]
+    public async Task Update_WhitespaceTitle_Validation_LeavesActiveNoteUntouched()
+    {
+        await _service.InitializeAsync(new InitRequest { Store = "project" });
+        await _service.CreateNoteAsync(new CreateNoteRequest
+        {
+            DocKey = "note-a",
+            Title = "Titolo valido",
+            Kind = DocumentKind.Guides,
+            ContentMd = "Corpo a.",
+        });
+
+        // Audit H1 trigger 1 + M7: a whitespace-only title used to reach
+        // Serialize AFTER the old file was already rewritten as superseded,
+        // stranding the key with zero active versions. Validation must fire
+        // before ANY file mutation.
+        var ex = await Assert.ThrowsAsync<KeepInMdException>(
+            () => _service.UpdateNoteAsync(new UpdateNoteRequest
+            {
+                DocKey = "note-a",
+                Title = "   ",
+                Mode = UpdateMode.Superseded,
+            }));
+        Assert.Equal(ErrorCode.Validation, ex.Code);
+
+        var note = await ProjectStore.FindActiveAsync("note-a");
+        Assert.NotNull(note);
+        Assert.Equal(DocumentStatus.Active, note.Frontmatter.Status);
+        Assert.Equal("Titolo valido", note.Frontmatter.Title);
+        var all = await ProjectStore.FindAllAsync("note-a");
+        Assert.Single(all); // no successor file was written either
     }
 
     // ---------- search ----------

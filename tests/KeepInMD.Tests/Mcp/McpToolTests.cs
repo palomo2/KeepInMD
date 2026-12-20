@@ -507,6 +507,46 @@ public sealed class McpToolTests
         Assert.Contains("code=not_found", logs);
     }
 
+    // ---------- wrong-typed arguments (audit M9: accepted divergence) ----------
+
+    [Fact]
+    public async Task Validation_WrongTypedArgument_SdkGenericError_PinnedDivergence()
+    {
+        await using var h = await McpHarness.CreateAsync();
+        await h.CallOkAsync("memory_init");
+
+        // Audit M9, confirmed against SDK 2.4.1: argument-type binding happens
+        // inside the SDK (AIFunction parameter binding) BEFORE the tool method
+        // runs, so a wrong-typed value never reaches our manual validation and
+        // the client gets the SDK's generic error instead of our
+        // {code,message,opId} payload. Documented in McpTools as an accepted
+        // divergence; this test pins the behavior so an SDK bump that changes
+        // it (for better or worse) is caught.
+        var wrongTypeTopK = await h.CallAsync("memory_search", new() { ["query"] = "x", ["topK"] = "abc" });
+        Assert.True(wrongTypeTopK.IsError is true);
+        Assert.Contains("An error occurred invoking", McpHarness.TextOf(wrongTypeTopK));
+        Assert.DoesNotContain("opId", McpHarness.TextOf(wrongTypeTopK));
+
+        var wrongTypeDocKey = await h.CallAsync("memory_get", new() { ["docKey"] = 123 });
+        Assert.True(wrongTypeDocKey.IsError is true);
+        Assert.Contains("An error occurred invoking", McpHarness.TextOf(wrongTypeDocKey));
+
+        var wrongTypeTags = await h.CallAsync("memory_create", new()
+        {
+            ["docKey"] = "note-x",
+            ["title"] = "X",
+            ["kind"] = "guides",
+            ["contentMd"] = "x",
+            ["tags"] = "not-a-list",
+        });
+        Assert.True(wrongTypeTags.IsError is true);
+
+        // What DOES work: numerically lossless JSON values bind to the
+        // parameter type (10 serializes from double 10.0 and binds to int).
+        var coerced = await h.CallAsync("memory_search", new() { ["query"] = "x", ["topK"] = 10.0 });
+        Assert.True(coerced.IsError is not true, McpHarness.TextOf(coerced));
+    }
+
     // ---------- schema helpers ----------
 
     private static string[] RequiredOf(JsonElement schema) =>

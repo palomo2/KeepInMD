@@ -35,6 +35,17 @@ public interface IIndexRepository
     /// </summary>
     void UpdateFileInfo(long docId, string filePath, DocumentStatus status, string contentHash);
 
+    /// <summary>
+    /// Writes the content hash of a document row AFTER its indexing completed
+    /// (deferred-hash protocol, audit M3): rows are upserted with an empty
+    /// hash so an interruption between file write and indexing leaves them to
+    /// be picked up by the next reindex instead of skipped as unchanged.
+    /// </summary>
+    void SetContentHash(long docId, string contentHash);
+
+    /// <summary>True when at least one embedding (document or chunk level) is stored.</summary>
+    bool HasAnyVectors();
+
     /// <summary>Deletes the row; chunks, tags, embeddings cascade.</summary>
     void DeleteByDocId(long docId);
 
@@ -77,6 +88,13 @@ public interface IIndexRepository
 
     /// <summary>Doc keys holding an explicit relation arc toward <paramref name="targetKey"/>.</summary>
     IReadOnlyList<string> FindLinkingDocKeys(string targetKey);
+
+    /// <summary>
+    /// Deletes every outgoing arc of a doc_key. Called after a hard delete so
+    /// arcs of removed keys do not accumulate forever (audit L2); incoming arcs
+    /// from other keys are kept — they mirror those notes' frontmatter.
+    /// </summary>
+    void DeleteRelationsBySourceKey(string docKey);
 
     string? GetSystemInfo(string key);
 

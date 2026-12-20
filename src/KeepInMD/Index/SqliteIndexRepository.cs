@@ -182,6 +182,31 @@ public sealed class SqliteIndexRepository : IIndexRepository
         }
     }
 
+    public void SetContentHash(long docId, string contentHash)
+    {
+        ArgumentNullException.ThrowIfNull(contentHash);
+
+        using var transaction = _connection.BeginTransaction();
+        try
+        {
+            using var command = Prepare(
+                "UPDATE documents SET content_hash = $contentHash WHERE doc_id = $docId;",
+                transaction);
+            command.Parameters.AddWithValue("$contentHash", contentHash);
+            command.Parameters.AddWithValue("$docId", docId);
+            // Lenient on purpose: a concurrent delete may have removed the row,
+            // and failing here would abort an operation whose file write and
+            // indexing already succeeded.
+            command.ExecuteNonQuery();
+            transaction.Commit();
+        }
+        catch
+        {
+            transaction.Rollback();
+            throw;
+        }
+    }
+
     public void ClearAll()
     {
         using var transaction = _connection.BeginTransaction();
@@ -252,6 +277,15 @@ public sealed class SqliteIndexRepository : IIndexRepository
     }
 
     // ---------- vectors ----------
+
+    public bool HasAnyVectors()
+    {
+        using var command = Prepare("""
+            SELECT EXISTS(SELECT 1 FROM document_embeddings)
+                OR EXISTS(SELECT 1 FROM chunk_embeddings);
+            """);
+        return Convert.ToInt64(command.ExecuteScalar()) == 1L;
+    }
 
     public void SetDocumentVector(long docId, float[] vector)
     {
@@ -409,7 +443,9 @@ public sealed class SqliteIndexRepository : IIndexRepository
         var sql = $"""
             SELECT d.doc_id, d.doc_key, d.title, d.kind, d.status,
                    NULL AS heading_path,
-                   snippet(documents_fts, 1, '', '', ' … ', {FtsSnippetTokens}) AS snippet,
+                   COALESCE(
+                       NULLIF(snippet(documents_fts, 1, '', '', ' … ', {FtsSnippetTokens}), ''),
+                       d.title) AS snippet,
                    documents_fts.rank AS bm25
             FROM documents_fts
             JOIN documents d ON d.doc_id = documents_fts.rowid
@@ -787,7 +823,7 @@ public sealed class SqliteIndexRepository : IIndexRepository
         document with
         {
             Tags = LoadTags(document.DocId),
-            Relations = LoadRelations(document.DocKey),
+            Relations = LoadRelations(document),
         };
 
     private IReadOnlyList<string> LoadTags(long docId)
@@ -806,11 +842,17 @@ public sealed class SqliteIndexRepository : IIndexRepository
         return tags;
     }
 
-    private NoteRelations LoadRelations(string docKey)
+    /// <summary>
+    /// Outgoing arcs are keyed by doc_key and shared across all versions of
+    /// the key; <c>superseded_by</c> is per ROW — the mapped value already
+    /// comes from this version's own documents row, and replacing it with a
+    /// key-level lookup would hand every version the oldest superseded row's
+    /// pointer (audit L1).
+    /// </summary>
+    private NoteRelations LoadRelations(MemoryDocument document)
     {
         var supersedes = new List<string>();
         var related = new List<string>();
-        string? supersededBy = null;
 
         using var command = Prepare("""
             SELECT target_key, relation_type
@@ -818,7 +860,7 @@ public sealed class SqliteIndexRepository : IIndexRepository
             WHERE source_key = $docKey
             ORDER BY relation_type, target_key
             """);
-        command.Parameters.AddWithValue("$docKey", docKey);
+        command.Parameters.AddWithValue("$docKey", document.DocKey);
 
         using var reader = command.ExecuteReader();
         while (reader.Read())
@@ -835,22 +877,32 @@ public sealed class SqliteIndexRepository : IIndexRepository
             }
         }
 
-        // superseded_by lives on the documents row, but relations are loaded
-        // after the base mapping; fetch it only when arcs exist is not enough
-        // (a superseded row can have no arcs), so query it directly.
-        using (var byFile = Prepare(
-                   "SELECT superseded_by FROM documents WHERE doc_key = $docKey AND status = 'superseded' AND superseded_by IS NOT NULL ORDER BY doc_id LIMIT 1;"))
-        {
-            byFile.Parameters.AddWithValue("$docKey", docKey);
-            supersededBy = byFile.ExecuteScalar() as string;
-        }
-
         return new NoteRelations
         {
             Supersedes = supersedes,
-            SupersededBy = supersededBy,
+            SupersededBy = document.Relations.SupersededBy,
             Related = related,
         };
+    }
+
+    public void DeleteRelationsBySourceKey(string docKey)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(docKey);
+        using var transaction = _connection.BeginTransaction();
+        try
+        {
+            using var command = Prepare(
+                "DELETE FROM document_relations WHERE source_key = $docKey;",
+                transaction);
+            command.Parameters.AddWithValue("$docKey", docKey);
+            command.ExecuteNonQuery();
+            transaction.Commit();
+        }
+        catch
+        {
+            transaction.Rollback();
+            throw;
+        }
     }
 
     private static IReadOnlyList<(long Id, float[] Vector)> ReadVectorPairs(SqliteCommand command)

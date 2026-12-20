@@ -129,7 +129,7 @@ public sealed class MarkdownStore : IMarkdownStore
 
     // ---------- initialization ----------
 
-    public Task InitializeAsync(CancellationToken cancellationToken = default)
+    public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(Root);
         foreach (DocumentKind kind in Enum.GetValues<DocumentKind>())
@@ -142,10 +142,10 @@ public sealed class MarkdownStore : IMarkdownStore
 
         if (!File.Exists(ConfigPath))
         {
-            File.WriteAllText(ConfigPath, DefaultConfigJson + "\n", Encoding.UTF8);
+            // Atomic like every other write (audit L26): a crash mid-write
+            // must not leave a truncated config.json behind.
+            await AtomicFileWriter.WriteAllTextAsync(ConfigPath, DefaultConfigJson + "\n", cancellationToken);
         }
-
-        return Task.CompletedTask;
     }
 
     // ---------- scanning & lookup ----------
@@ -167,6 +167,14 @@ public sealed class MarkdownStore : IMarkdownStore
             catch (FrontmatterException ex)
             {
                 invalid.Add(new InvalidNoteFile(relative, ex.Message));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Unreadable files (transient AV locks, permission problems)
+                // must not abort the whole scan: they surface as warnings on
+                // the same channel as invalid frontmatter, so reindex still
+                // reconciles everything else.
+                invalid.Add(new InvalidNoteFile(relative, $"file could not be read: {ex.Message}"));
             }
         }
 
@@ -204,9 +212,18 @@ public sealed class MarkdownStore : IMarkdownStore
                 continue;
             }
 
-            if (noteFile.Frontmatter.Status == DocumentStatus.Active && active is null)
+            if (noteFile.Frontmatter.Status != DocumentStatus.Active)
             {
-                active = noteFile; // at most one active per doc_key is an invariant
+                continue;
+            }
+
+            // Deterministic arbitration on duplicates (which the invariants
+            // forbid but races or crashes can leave behind): the
+            // lexicographically smallest path always wins, so concurrent
+            // readers agree on which active version is canonical.
+            if (active is null || string.CompareOrdinal(noteFile.RelativePath, active.RelativePath) < 0)
+            {
+                active = noteFile;
             }
         }
 
@@ -261,9 +278,36 @@ public sealed class MarkdownStore : IMarkdownStore
         DocKeyValidator.Validate(frontmatter.DocKey);
         EnsureValidWrite(frontmatter, contentMd, requireActive: true);
 
+        // Pre-check (audit M6): an active version already on disk means this
+        // create would duplicate it — fail before writing anything. Races
+        // that pass this check are still arbitrated after the write below.
+        var existing = await FindActiveAsync(frontmatter.DocKey, cancellationToken);
+        if (existing is not null)
+        {
+            throw new KeepInMdException(
+                ErrorCode.Conflict,
+                $"an active note for doc_key '{frontmatter.DocKey}' already exists ('{existing.RelativePath}').");
+        }
+
         var fullPath = await ResolveFilePathAsync(frontmatter.Kind, frontmatter.DocKey, cancellationToken);
         var content = FrontmatterParser.Serialize(frontmatter, contentMd);
         await AtomicFileWriter.WriteAllTextAsync(Path.Combine(Root, fullPath), content, cancellationToken);
+
+        // Concurrent creates can pass the caller's "key is free" check before
+        // either write lands, leaving two active files for the same doc_key.
+        // Arbitrate after the fact: the lexicographically smallest path wins
+        // and the loser removes ITS OWN file, then reports the conflict —
+        // each writer only ever deletes what it created, so the arbitration
+        // can never destroy either note.
+        var winner = await FindActiveAsync(frontmatter.DocKey, cancellationToken);
+        if (winner is not null && !string.Equals(winner.RelativePath, fullPath, StringComparison.Ordinal))
+        {
+            await AtomicFileWriter.DeleteAsync(Path.Combine(Root, fullPath), cancellationToken);
+            throw new KeepInMdException(
+                ErrorCode.Conflict,
+                $"an active note for doc_key '{frontmatter.DocKey}' already exists ('{winner.RelativePath}'); concurrent create lost arbitration.");
+        }
+
         return fullPath;
     }
 
@@ -295,6 +339,13 @@ public sealed class MarkdownStore : IMarkdownStore
         var oldNote = await TryReadNoteAsync(oldFullPath, cancellationToken)
             ?? throw new KeepInMdException(ErrorCode.NotFound, $"note file '{oldRelativePath}' not found.");
 
+        if (oldNote.Frontmatter.Status != DocumentStatus.Active)
+        {
+            throw new KeepInMdException(
+                ErrorCode.Conflict,
+                $"note file '{oldRelativePath}' is '{DocumentEnums.ToDbValue(oldNote.Frontmatter.Status)}'; only an active note can be superseded.");
+        }
+
         if (!string.Equals(oldNote.Frontmatter.DocKey, newFrontmatter.DocKey, StringComparison.Ordinal))
         {
             throw new KeepInMdException(
@@ -306,21 +357,25 @@ public sealed class MarkdownStore : IMarkdownStore
 
         var newRelativePath = await ResolveFilePathAsync(newFrontmatter.Kind, newFrontmatter.DocKey, cancellationToken);
 
-        // Order matters: mark the old file first. If we crash in between, the
-        // old file points at a successor that does not exist yet — harmless,
-        // and re-running the update converges. The reverse order could leave
-        // two active versions on disk, which violates the core invariant.
+        // Serialize BOTH versions before writing either one. If the successor
+        // write fails (disk full, locked folder), the old file is still the
+        // untouched active note — the update simply did not happen and a retry
+        // converges. The successor is then written FIRST and the old file
+        // marked superseded second: a crash in between leaves two active
+        // versions on disk, which FindActiveAsync arbitrates deterministically
+        // and reindex reports — recoverable. The reverse order would leave the
+        // old file superseded while the successor never lands, and an update
+        // needs an active note to proceed: an unrecoverable orphan.
         var supersededOld = oldNote.Frontmatter with
         {
             Status = DocumentStatus.Superseded,
             Relations = oldNote.Frontmatter.Relations with { SupersededBy = newRelativePath },
         };
         var oldContent = FrontmatterParser.Serialize(supersededOld, oldNote.Body);
-        await AtomicFileWriter.WriteAllTextAsync(oldFullPath, oldContent, cancellationToken);
-
-        var newFullPath = Path.Combine(Root, newRelativePath);
         var newContent = FrontmatterParser.Serialize(newFrontmatter, newContentMd);
-        await AtomicFileWriter.WriteAllTextAsync(newFullPath, newContent, cancellationToken);
+
+        await AtomicFileWriter.WriteAllTextAsync(Path.Combine(Root, newRelativePath), newContent, cancellationToken);
+        await AtomicFileWriter.WriteAllTextAsync(oldFullPath, oldContent, cancellationToken);
         return newRelativePath;
     }
 
@@ -329,6 +384,17 @@ public sealed class MarkdownStore : IMarkdownStore
         var fullPath = PathGuard.EnsureInside(Root, relativePath);
         var note = await TryReadNoteAsync(fullPath, cancellationToken)
             ?? throw new KeepInMdException(ErrorCode.NotFound, $"note file '{relativePath}' not found.");
+
+        // Defense in depth (audit L26): only an active note can be archived.
+        // The service only ever passes the active version; this keeps a
+        // double archive (or archiving a superseded file) from silently
+        // rewriting lifecycle state.
+        if (note.Frontmatter.Status != DocumentStatus.Active)
+        {
+            throw new KeepInMdException(
+                ErrorCode.Conflict,
+                $"note file '{relativePath}' is '{DocumentEnums.ToDbValue(note.Frontmatter.Status)}'; only an active note can be archived.");
+        }
 
         Directory.CreateDirectory(ArchiveDirectory);
         var baseName = Path.GetFileNameWithoutExtension(fullPath);
@@ -413,7 +479,13 @@ public sealed class MarkdownStore : IMarkdownStore
     {
         try
         {
-            var text = await File.ReadAllTextAsync(fullPath, cancellationToken);
+            // Same decoding as ReadFileCoreAsync (audit M12): bytes → UTF-8
+            // with replacement fallback. The old ReadAllTextAsync also decoded
+            // UTF-16 BOM files, so ExistsKeyAsync could see keys that no
+            // lookup or reindex would ever resolve — inconsistent views of
+            // the same store.
+            var bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
+            var text = Encoding.UTF8.GetString(bytes);
             var (frontmatter, _) = FrontmatterParser.Parse(text, ToRelative(fullPath));
             return frontmatter;
         }

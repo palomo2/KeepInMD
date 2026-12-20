@@ -90,6 +90,12 @@ internal sealed class PipeStream : Stream
         }
     }
 
+    /// <summary>
+    /// Completes the write side: after draining the buffered chunks, reads
+    /// return 0 (EOF) — simulates a client closing its stdin.
+    /// </summary>
+    public void CompleteWriting() => _ch.Writer.TryComplete();
+
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
 
     public override void SetLength(long value) => throw new NotSupportedException();

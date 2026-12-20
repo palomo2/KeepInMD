@@ -31,6 +31,12 @@ public sealed class OnnxEmbeddingService : IEmbeddingService, IDisposable
     private readonly Lazy<string> _fingerprint;
     private volatile bool _disposed;
 
+    // Dispose/inference handshake (audit L5): in-flight tasks are counted,
+    // and the session is only torn down when the count reaches zero — a task
+    // already inside Run() finishes first, a new call fails fast instead.
+    private int _inFlight;
+    private int _sessionDisposed;
+
     /// <param name="onnxModelPath">Path of the exported ONNX model.</param>
     /// <param name="tokenizerJsonPath">
     /// Path of the model's <c>tokenizer.json</c> (distributed with the model).
@@ -95,7 +101,25 @@ public sealed class OnnxEmbeddingService : IEmbeddingService, IDisposable
             () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return RunInference(ids);
+
+                // Register BEFORE re-checking disposal (audit L5): a
+                // concurrent Dispose either sees this in-flight count and
+                // defers the session teardown to this task's finally block,
+                // or runs entirely before the check — never both "session
+                // torn down" and "task reaches Run() on it".
+                Interlocked.Increment(ref _inFlight);
+                try
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    return RunInference(ids);
+                }
+                finally
+                {
+                    if (Interlocked.Decrement(ref _inFlight) == 0)
+                    {
+                        DisposeSessionWhenIdle();
+                    }
+                }
             },
             cancellationToken);
     }
@@ -244,7 +268,12 @@ public sealed class OnnxEmbeddingService : IEmbeddingService, IDisposable
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
 
-    /// <summary>Disposes the ONNX session when it has been created.</summary>
+    /// <summary>
+    /// Disposes the ONNX session when it has been created. Inference tasks
+    /// already running are not interrupted: the session is released once the
+    /// last of them finishes (audit L5), so a shutdown racing a call can
+    /// never <c>Run</c> on a torn-down session.
+    /// </summary>
     public void Dispose()
     {
         if (_disposed)
@@ -253,6 +282,31 @@ public sealed class OnnxEmbeddingService : IEmbeddingService, IDisposable
         }
 
         _disposed = true;
+        DisposeSessionWhenIdle();
+    }
+
+    /// <summary>
+    /// Releases the session unless an inference task is still running; when
+    /// one is, that task performs the release on completion instead. No-op
+    /// while the service is alive (no dispose requested).
+    /// </summary>
+    private void DisposeSessionWhenIdle()
+    {
+        if (!_disposed)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _inFlight) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _sessionDisposed, 1) != 0)
+        {
+            return;
+        }
+
         if (_session.IsValueCreated)
         {
             _session.Value.Dispose();

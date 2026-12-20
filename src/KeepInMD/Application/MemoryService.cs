@@ -139,8 +139,15 @@ public sealed class MemoryService
 
         using var context = NewContext(target, store);
         var document = ToMemoryDocument(note);
-        var docId = context.Repository.UpsertDocument(document);
+
+        // Deferred content hash (audit M3): upsert with an EMPTY hash and set
+        // the real one only after indexing succeeded. A crash in between
+        // leaves the empty hash, which never matches the reindex diff — the
+        // file is picked up automatically instead of skipped as unchanged.
+        var docId = context.Repository.UpsertDocument(document with { ContentHash = "" });
         await IndexDocumentAsync(context.Repository, docId, document, cancellationToken);
+        context.Repository.SetContentHash(docId, document.ContentHash);
+
         await RegenerateIndexAsync(store, context.Repository, cancellationToken);
 
         return new CreateNoteResult
@@ -178,6 +185,20 @@ public sealed class MemoryService
         var summary = request.Summary ?? old.Frontmatter.Summary;
         var tags = request.Tags ?? old.Frontmatter.Tags;
         var content = request.ContentMd ?? old.Body;
+
+        // Mirror create's validation on the MERGED values. Without it a
+        // whitespace title/content reaches Serialize only after the old file
+        // was already rewritten (superseded mode), stranding the key with
+        // zero active versions (audit H1 trigger 1).
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            throw Validation("title must not be empty.");
+        }
+
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            throw Validation("note content must not be empty.");
+        }
 
         var titleChanged = !string.Equals(title, old.Frontmatter.Title, StringComparison.Ordinal);
         var summaryChanged = !string.Equals(summary, old.Frontmatter.Summary, StringComparison.Ordinal);
@@ -236,20 +257,33 @@ public sealed class MemoryService
 
         var note = await store.ReadFileAsync(filePath, cancellationToken);
         var document = ToMemoryDocument(note);
-        var docId = context.Repository.UpsertDocument(document);
+
+        // Deferred content hash (audit M3) — see the create path.
+        var docId = context.Repository.UpsertDocument(document with { ContentHash = "" });
 
         // Overwrite with an unchanged body (title/summary/tags-only edit):
-        // the stored chunks and vectors are still valid, so skip re-indexing —
-        // unless the row is missing (a stale index needs the backfill).
-        // Superseded always indexes: the successor is a brand-new row.
+        // the stored chunks and their vectors are still valid, so skip
+        // re-chunking — unless the row is missing (a stale index needs the
+        // backfill). The summary channel, however, embeds
+        // "title + summary + tags" — the highest-weight RRF channel (0.40) —
+        // so a metadata-only edit still refreshes exactly that vector
+        // (audit M2). Superseded always indexes: the successor is a
+        // brand-new row.
         var bodyUnchanged = string.Equals(old.Body, note.Body, StringComparison.Ordinal);
         var needsReindex = mode == UpdateMode.Superseded || previousRow is null || !bodyUnchanged;
         if (needsReindex)
         {
             await IndexDocumentAsync(context.Repository, docId, document, cancellationToken);
         }
+        else if (titleChanged || summaryChanged || tagsChanged)
+        {
+            await IndexSummaryVectorAsync(context.Repository, docId, document, cancellationToken);
+        }
 
-        var impacted = _referenceFinder.FindActiveImpacted(context.Repository, request.DocKey);
+        context.Repository.SetContentHash(docId, document.ContentHash);
+
+        var impacted = await _referenceFinder.FindActiveImpactedAsync(
+            context.Repository, LoadActiveRelations(store), request.DocKey, cancellationToken);
         await RegenerateIndexAsync(store, context.Repository, cancellationToken);
 
         return new UpdateNoteResult
@@ -445,7 +479,8 @@ public sealed class MemoryService
         using var context = NewContext(target, store);
 
         // Impacted references BEFORE the rows change (arcs point at the doc_key).
-        var impacted = _referenceFinder.FindActiveImpacted(context.Repository, request.DocKey);
+        var impacted = await _referenceFinder.FindActiveImpactedAsync(
+            context.Repository, LoadActiveRelations(store), request.DocKey, cancellationToken);
 
         var hard = request.Hard ?? settings.DeleteMode == DeleteMode.Hard;
         var mode = hard ? DeleteMode.Hard : DeleteMode.Soft;
@@ -480,10 +515,22 @@ public sealed class MemoryService
                 else
                 {
                     // Stale index (row missing): insert fresh so the archived
-                    // note stays discoverable with status=all.
-                    context.Repository.UpsertDocument(archivedDocument);
+                    // note stays discoverable with status=all. Deferred hash
+                    // (audit M3): nothing is indexed here, so the empty hash
+                    // lets the next reindex pick the note up instead of
+                    // skipping it as unchanged.
+                    context.Repository.UpsertDocument(archivedDocument with { ContentHash = "" });
                 }
             }
+        }
+
+        if (hard)
+        {
+            // Every version of the key is gone: drop its outgoing arcs so
+            // document_relations does not accumulate orphans (audit L2).
+            // Incoming arcs from other keys are kept — they mirror those
+            // notes' frontmatter until the caller edits them.
+            context.Repository.DeleteRelationsBySourceKey(request.DocKey);
         }
 
         await RegenerateIndexAsync(store, context.Repository, cancellationToken);
@@ -516,12 +563,17 @@ public sealed class MemoryService
         using var context = NewContext(target, store);
         var repository = context.Repository;
 
-        // Step 1: model fingerprint check — a different model invalidates every vector.
+        // Step 1: model fingerprint check — a different model invalidates every
+        // vector. The fingerprint is recorded at every vector WRITE (create,
+        // update, reindex), so a missing fingerprint while vectors exist means
+        // legacy data from before that recording existed: rebuild to keep one
+        // model's vectors per store (audit M3).
         var currentFingerprint = _embeddings.ModelFingerprint;
         var storedFingerprint = repository.GetSystemInfo("embedding_model_hash");
         var modelRebuild = full
             || (storedFingerprint is not null
-                && !string.Equals(storedFingerprint, currentFingerprint, StringComparison.Ordinal));
+                && !string.Equals(storedFingerprint, currentFingerprint, StringComparison.Ordinal))
+            || (storedFingerprint is null && repository.HasAnyVectors());
         if (modelRebuild)
         {
             repository.ClearAll();
@@ -532,6 +584,37 @@ public sealed class MemoryService
         foreach (var invalid in scan.Invalid)
         {
             warnings.Add($"{invalid.RelativePath}: {invalid.Reason}");
+        }
+
+        // Duplicate-active visibility (audit M6): races or crashes can leave
+        // more than one active version per doc_key. FindActiveAsync arbitrates
+        // deterministically, but the reindex report must make it visible.
+        var activeByKey = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var file in scan.Files)
+        {
+            if (file.Frontmatter.Status != DocumentStatus.Active)
+            {
+                continue;
+            }
+
+            if (!activeByKey.TryGetValue(file.Frontmatter.DocKey, out var paths))
+            {
+                paths = [];
+                activeByKey[file.Frontmatter.DocKey] = paths;
+            }
+
+            paths.Add(file.RelativePath);
+        }
+
+        foreach (var (key, paths) in activeByKey)
+        {
+            if (paths.Count > 1)
+            {
+                var sorted = paths.Order(StringComparer.Ordinal).ToArray();
+                warnings.Add(
+                    $"doc_key '{key}' has {paths.Count} active versions ({string.Join(", ", sorted)}); "
+                    + $"'{sorted[0]}' wins lookups (lexicographic arbitration)");
+            }
         }
 
         var existingRows = new Dictionary<string, MemoryDocument>(StringComparer.Ordinal);
@@ -559,8 +642,14 @@ public sealed class MemoryService
             }
 
             var document = ToMemoryDocument(file);
-            var docId = repository.UpsertDocument(document);
+
+            // Deferred content hash (audit M3): the hash is written only once
+            // the document is fully indexed — an interrupted reindex leaves
+            // empty hashes behind, which the next run picks up instead of
+            // skipping the file as unchanged.
+            var docId = repository.UpsertDocument(document with { ContentHash = "" });
             await IndexDocumentAsync(repository, docId, document, cancellationToken);
+            repository.SetContentHash(docId, document.ContentHash);
             if (existing is null)
             {
                 created++;
@@ -689,8 +778,8 @@ public sealed class MemoryService
 
     /// <summary>
     /// Chunks the body, stores chunks + per-chunk vectors and the summary-level
-    /// vector ("title + summary + tags", schema doc §3). Sequential on purpose:
-    /// correctness first, batching later if embedding becomes the bottleneck.
+    /// vector. Sequential on purpose: correctness first, batching later if
+    /// embedding becomes the bottleneck.
     /// </summary>
     private async Task IndexDocumentAsync(
         IIndexRepository repository,
@@ -707,14 +796,53 @@ public sealed class MemoryService
             repository.SetChunkVector(chunkIds[i], vector);
         }
 
+        await IndexSummaryVectorAsync(repository, docId, document, cancellationToken);
+
+        // Record WHICH model produced these vectors (audit M3): reindex
+        // compares this fingerprint against the current one to decide on a
+        // rebuild. Recording at write time — not only at reindex time —
+        // keeps "vectors exist but fingerprint missing" a true legacy-data
+        // edge instead of the normal first-reindex state.
+        repository.SetSystemInfo("embedding_model_hash", _embeddings.ModelFingerprint);
+    }
+
+    /// <summary>
+    /// Embeds and stores ONLY the summary-channel vector ("title + summary +
+    /// tags", schema doc §3). Used for metadata-only updates in overwrite
+    /// mode, where the body — and therefore the chunks — is unchanged
+    /// (audit M2).
+    /// </summary>
+    private async Task IndexSummaryVectorAsync(
+        IIndexRepository repository,
+        long docId,
+        MemoryDocument document,
+        CancellationToken cancellationToken)
+    {
         var summaryText = BuildSummaryEmbedText(document);
         if (!string.IsNullOrWhiteSpace(summaryText))
         {
             var summaryVector = await _embeddings
                 .EmbedAsync(summaryText, EmbeddingPurpose.Passage, cancellationToken);
             repository.SetDocumentVector(docId, summaryVector);
+
+            // See IndexDocumentAsync: every vector write records the model
+            // fingerprint that produced it (idempotent when both run).
+            repository.SetSystemInfo("embedding_model_hash", _embeddings.ModelFingerprint);
         }
     }
+
+    /// <summary>
+    /// File-layer relation loader for <see cref="ImpactedReferenceFinder"/>:
+    /// the CURRENT relations of a doc_key's active note (null when there is no
+    /// active note). Reading the file is what makes the impacted check immune
+    /// to a stale arc table (audit M10).
+    /// </summary>
+    private static Func<string, CancellationToken, Task<NoteRelations?>> LoadActiveRelations(IMarkdownStore store) =>
+        async (docKey, cancellationToken) =>
+        {
+            var note = await store.FindActiveAsync(docKey, cancellationToken);
+            return note?.Frontmatter.Relations;
+        };
 
     /// <summary>Text embedded for the summary channel (schema doc §3: title + summary + tags).</summary>
     private static string BuildSummaryEmbedText(MemoryDocument document)

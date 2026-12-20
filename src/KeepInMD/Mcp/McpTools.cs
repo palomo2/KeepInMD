@@ -22,16 +22,40 @@ namespace KeepInMD.Mcp;
 /// and query text are NEVER logged (contracts §1.4): queries appear only
 /// as length + truncated SHA-256.
 /// </para>
+/// <para>
+/// The embedding service is SESSION-scoped (audit M1): ONE instance shared
+/// across all tool calls instead of a fresh ONNX session per call (model
+/// load from disk every time) — the wrapper is disposed by
+/// <see cref="McpServerSession"/> at shutdown. Known trade-off: a model-path
+/// config change mid-session does not rebuild the already-loaded service;
+/// restart the server for that.
+/// </para>
+/// <para>
+/// KNOWN DIVERGENCE (audit M9, accepted): argument-TYPE binding happens
+/// inside the SDK (MEAI <c>AIFunction</c> parameter binding) BEFORE the tool
+/// method runs, so a wrong-typed value (e.g. <c>topK: "abc"</c> where the
+/// schema says integer, or <c>tags: "string"</c> where it says array) never
+/// reaches the manual validation below — the client receives the SDK's
+/// generic "An error occurred invoking 'X'." error instead of our
+/// {code,message,opId} payload. Missing or wrong-ENUM/FORMAT values DO
+/// arrive as null/invalid strings and produce our payload (all parameters
+/// are optional at the SDK level for exactly that reason). The remaining
+/// interception points are the SDK's [Experimental] request filters; not
+/// worth the experimental dependency for a rare client bug. Behavior is
+/// pinned by <c>Validation_WrongTypedArgument_SdkGenericError_PinnedDivergence</c>.
+/// </para>
 /// </summary>
 internal sealed class McpTools
 {
     private readonly McpHost _host;
     private readonly ILogger _logger;
+    private readonly IEmbeddingService _embeddings;
 
-    public McpTools(McpHost host, ILogger logger)
+    public McpTools(McpHost host, ILogger logger, IEmbeddingService embeddings)
     {
         _host = host;
         _logger = logger;
+        _embeddings = embeddings;
     }
 
     // ---------- memory_init ----------
@@ -209,11 +233,17 @@ internal sealed class McpTools
         var call = Begin("memory_get", $"store={store ?? "auto"} docKey={docKey}");
         try
         {
+            // Validate BEFORE BuildService (audit L20): the receiver of the
+            // await chain is evaluated first, so an inlined BuildService(...)
+            // would surface store_not_initialized instead of the validation
+            // error when no store exists yet.
+            var docKeyValidated = Require("docKey", docKey);
+            var storeScope = ParseStore(store);
             var result = await BuildService(needsEmbeddings: false).GetNoteAsync(
                 new GetNoteRequest
                 {
-                    DocKey = Require("docKey", docKey),
-                    Store = ParseStore(store),
+                    DocKey = docKeyValidated,
+                    Store = storeScope,
                     AllVersions = allVersions ?? false,
                 },
                 cancellationToken);
@@ -242,14 +272,20 @@ internal sealed class McpTools
         var call = Begin("memory_link", $"store={store ?? "auto"} sourceKey={sourceKey} targetKey={targetKey}");
         try
         {
+            // Validate BEFORE BuildService — see the Get comment (audit L20).
+            var source = Require("sourceKey", sourceKey);
+            var target = Require("targetKey", targetKey);
+            var relationType = WireParsing.ParseEnumValue<RelationType>(type, "type")
+                ?? throw new KeepInMdException(ErrorCode.Validation, "missing required parameter 'type'.");
+            var storeScope = ParseStore(store);
+
             var result = await BuildService(needsEmbeddings: false).LinkNotesAsync(
                 new LinkNoteRequest
                 {
-                    SourceKey = Require("sourceKey", sourceKey),
-                    TargetKey = Require("targetKey", targetKey),
-                    Type = WireParsing.ParseEnumValue<RelationType>(type, "type")
-                        ?? throw new KeepInMdException(ErrorCode.Validation, "missing required parameter 'type'."),
-                    Store = ParseStore(store),
+                    SourceKey = source,
+                    TargetKey = target,
+                    Type = relationType,
+                    Store = storeScope,
                 },
                 cancellationToken);
             call.Succeed($"sourceKey={result.SourceKey} targetKey={result.TargetKey} relationsUpdated={result.RelationsUpdated}");
@@ -276,12 +312,16 @@ internal sealed class McpTools
         var call = Begin("memory_delete", $"store={store ?? "auto"} docKey={docKey} hard={hard ?? false}");
         try
         {
+            // Validate BEFORE BuildService — see the Get comment (audit L20).
+            var docKeyValidated = Require("docKey", docKey);
+            var storeScope = ParseStore(store);
+
             var result = await BuildService(needsEmbeddings: false).DeleteNoteAsync(
                 new DeleteNoteRequest
                 {
-                    DocKey = Require("docKey", docKey),
+                    DocKey = docKeyValidated,
                     Hard = hard, // null takes the configured deleteMode (default soft)
-                    Store = ParseStore(store),
+                    Store = storeScope,
                 },
                 cancellationToken);
             call.Succeed($"docKey={result.DocKey} mode={result.Mode}");
@@ -336,32 +376,24 @@ internal sealed class McpTools
     /// the start directory again and the config is reloaded, so stores
     /// created via <c>memory_init</c> or config edits mid-session take
     /// effect on the next call (contracts §4 idempotency/restart).
+    /// The embedding service is the session-scoped one shared across calls
+    /// (audit M1) — only the store/config detection is per call.
     /// </summary>
     private MemoryService BuildService(bool needsEmbeddings)
     {
         var (resolver, settings) = StoreBootstrap.Resolve(_host.StartDirectory, _host.GlobalRootOverride);
 
-        IEmbeddingService embeddings;
-        if (_host.EmbeddingOverride is not null)
+        if (needsEmbeddings && _host.EmbeddingOverride is null)
         {
-            // Tests: deterministic stand-in, no model files involved.
-            embeddings = _host.EmbeddingOverride;
-        }
-        else
-        {
-            if (needsEmbeddings)
-            {
-                // Fail fast on missing model files BEFORE touching the store
-                // (same rule as the CLI verbs). Cheap existence checks only —
-                // the tokenizer/ONNX load stays lazy until the first call.
-                ModelPaths.Resolve(settings, _host.ModelsDir);
-            }
-
-            embeddings = new LazyEmbeddingService(
-                () => ModelPaths.BuildEmbeddingService(settings, _host.ModelsDir));
+            // Fail fast on missing model files BEFORE touching the store
+            // (same rule as the CLI verbs). Cheap existence checks only —
+            // the tokenizer/ONNX load stays lazy until the first call. The
+            // shared service resolves its own paths with the same logic on
+            // first use, so check and service agree on the model location.
+            ModelPaths.Resolve(settings, _host.ModelsDir);
         }
 
-        return new MemoryService(resolver, embeddings);
+        return new MemoryService(resolver, _embeddings);
     }
 
     private CallScope Begin(string tool, string detail)

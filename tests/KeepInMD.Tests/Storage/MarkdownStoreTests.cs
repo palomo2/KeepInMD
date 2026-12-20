@@ -82,15 +82,42 @@ public class MarkdownStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task SameMonthSecondVersionGetsNumericSuffix()
+    public async Task CreateNote_SecondActiveForSameKey_ThrowsConflict_LoserCleansUp()
+    {
+        await _store.InitializeAsync();
+        await _store.CreateNoteAsync(Frontmatter(), "v1");
+
+        // At most one ACTIVE version per doc_key (audit M6): a second direct
+        // create for the same key is rejected instead of landing a duplicate
+        // active file. The suffix mechanism (v1/v2 filenames) still serves
+        // supersede — see SupersedeMarksOldVersionAndWritesSuccessor.
+        var ex = await Assert.ThrowsAsync<KeepInMdException>(
+            () => _store.CreateNoteAsync(Frontmatter(), "v2"));
+        Assert.Equal(ErrorCode.Conflict, ex.Code);
+
+        // The loser removes ITS OWN file only: the original survives untouched.
+        var scan = await _store.ScanAsync();
+        Assert.Single(scan.Files);
+        Assert.Equal($"guides/{MonthPrefix}_my-key.md", scan.Files[0].RelativePath);
+    }
+
+    [Fact]
+    public async Task FindActive_DuplicateActives_LexicographicallySmallestWins()
     {
         await _store.InitializeAsync();
 
-        var first = await _store.CreateNoteAsync(Frontmatter(), "v1");
-        var second = await _store.CreateNoteAsync(Frontmatter(), "v2");
+        // Plant two active files for the same key (a state races/crashes can
+        // leave behind): readers must agree deterministically on the
+        // lexicographically smallest path (audit M6).
+        var content = FrontmatterParser.Serialize(Frontmatter(), "pianizzato.");
+        var smaller = $"guides/{MonthPrefix}_my-key-0.md";
+        var larger = $"guides/{MonthPrefix}_my-key.md";
+        await File.WriteAllTextAsync(Path.Combine(_temp.Path, smaller.Replace('/', Path.DirectorySeparatorChar)), content);
+        await File.WriteAllTextAsync(Path.Combine(_temp.Path, larger.Replace('/', Path.DirectorySeparatorChar)), content);
 
-        Assert.Equal($"guides/{MonthPrefix}_my-key.md", first);
-        Assert.Equal($"guides/{MonthPrefix}_my-key-2.md", second);
+        var active = await _store.FindActiveAsync("my-key");
+        Assert.NotNull(active);
+        Assert.Equal(smaller, active.RelativePath);
     }
 
     [Fact]

@@ -62,6 +62,37 @@ public sealed class CliMcpVerbTests
     }
 
     [Fact]
+    public async Task McpVerb_StdinEof_GracefulShutdown_Exit0()
+    {
+        using var temp = new TempStore("keepinmd-cli-mcp-eof");
+        var repoRoot = Path.Combine(temp.Path, "repo");
+        Directory.CreateDirectory(Path.Combine(repoRoot, ".git"));
+
+        var clientToServer = new Mcp.PipeStream();
+        var serverToClient = new Mcp.PipeStream();
+        var app = new CliApp(new CliHost
+        {
+            StartDirectory = repoRoot,
+            GlobalRootOverride = Path.Combine(temp.Path, "global"),
+            EmbeddingOverride = new TestEmbeddingService(),
+            Stdout = new StringWriter(),
+            Stderr = new StringWriter(),
+            McpInputStream = clientToServer,
+            McpOutputStream = serverToClient,
+        });
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var runTask = app.RunAsync(["mcp"], cts.Token);
+
+        // The client closes stdin without any further request: the server
+        // must treat EOF as a normal shutdown, not a crash (audit M8 noted
+        // this path was untested).
+        clientToServer.CompleteWriting();
+
+        Assert.Equal(0, await runTask);
+    }
+
+    [Fact]
     public async Task McpVerb_Help_ListedAmongVerbs()
     {
         using var temp = new TempStore("keepinmd-cli-mcp-help");
