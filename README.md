@@ -1,4 +1,4 @@
-<div align="center">
+<div align="center" markdown="1">
 
 # 🧠 KeepInMD
 
@@ -128,7 +128,7 @@ KeepInMD is pre-release: build from source, or publish the single-file artifact 
 
 ## 🚧 Status & roadmap
 
-**Pre-release.** The implementation is complete and green — 271 tests, 0 build warnings — and end-to-end smoke tests pass with the real binary and the real model on both surfaces (CLI verbs and MCP stdio). The single-file self-contained publish recipe is validated (win-x64, ~96 MB, smoke-tested with the real model), and the `KeepInMD`/`keepinmd` name is verified available on GitHub, npm, PyPI, crates.io, NuGet, and the obvious domains. Planned: retention/purge commands for archived and superseded notes.
+**Pre-release.** The implementation is complete and green — 271 tests, 0 build warnings — and end-to-end smoke tests pass with the real binary and the real model on both surfaces (CLI verbs and MCP stdio). The single-file self-contained publish recipe is validated (win-x64, ~96 MB, smoke-tested with the real model). Planned: retention/purge commands for archived and superseded notes.
 
 ## 📚 Documentation
 
