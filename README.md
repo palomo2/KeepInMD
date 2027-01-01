@@ -6,6 +6,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ![.NET 10](https://img.shields.io/badge/.net-10-red) ![MCP Server](https://img.shields.io/badge/mcp-server-green)
 
+[**View Source on GitHub**](https://github.com/palomo2/KeepInMD) · [Installation Guide](doc/install.md)
+
 Local-first · fully offline · full .NET stack — no cloud, no API keys, no Python sidecars, no telemetry.
 
 `keepinmd` gives coding agents a persistent memory: **hybrid semantic + full-text search** over plain Markdown notes, with embeddings computed **in-process via ONNX Runtime** — delivered as a CLI and an MCP stdio server.
