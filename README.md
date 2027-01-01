@@ -4,7 +4,7 @@
 
 **Agent memory that lives in Markdown.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ![.NET 10](https://img.shields.io/badge/.net-10-red) ![MCP Server](https://img.shields.io/badge/mcp-server-green)
 
 Local-first · fully offline · full .NET stack — no cloud, no API keys, no Python sidecars, no telemetry.
 
